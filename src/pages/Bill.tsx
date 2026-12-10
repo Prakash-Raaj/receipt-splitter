@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { RealtimeChannel } from '@supabase/supabase-js'
 import { useParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
@@ -13,6 +14,10 @@ import { computeSplit } from '../lib/split'
 import { DEMO_BILL_ID, rememberBill } from '../lib/recent'
 import Spinner from '../components/Spinner'
 import NotFound from './NotFound'
+import PresenceBar from '../components/PresenceBar'
+import type { Viewer } from '../components/PresenceBar'
+import Toasts from '../components/Toasts'
+import type { Toast } from '../components/Toasts'
 
 export default function Bill() {
   const { id } = useParams<{ id: string }>()
@@ -26,6 +31,16 @@ export default function Bill() {
   const [editing, setEditing] = useState(false)
   const [live, setLive] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [viewers, setViewers] = useState<Viewer[]>([])
+  const [toasts, setToasts] = useState<Toast[]>([])
+  const channelRef = useRef<RealtimeChannel | null>(null)
+  const prevStatus = useRef<string | null>(null)
+
+  const toast = useCallback((text: string, tone: Toast['tone'] = 'info') => {
+    const t = { id: Date.now() + Math.random(), text, tone }
+    setToasts((ts) => [...ts.slice(-2), t])
+    setTimeout(() => setToasts((ts) => ts.filter((x) => x.id !== t.id)), 3000)
+  }, [])
 
   const load = useCallback(async () => {
     if (!id) return
@@ -49,20 +64,51 @@ export default function Bill() {
     setLoading(false)
   }, [id])
 
+  // One channel per bill: DB changes + presence (who's here) + broadcast (claim toasts)
+  const userId = user?.id
   useEffect(() => {
-    if (!id) return
+    if (!id || !userId) return
     load()
     const ch = supabase
-      .channel(`bill-${id}`)
+      .channel(`bill:${id}`, { config: { presence: { key: userId }, broadcast: { self: false } } })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'bills', filter: `id=eq.${id}` }, () => load())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'items', filter: `bill_id=eq.${id}` }, () => load())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'claims', filter: `bill_id=eq.${id}` }, () => load())
+      .on('presence', { event: 'sync' }, () => {
+        const state = ch.presenceState<{ name: string }>()
+        setViewers(
+          Object.entries(state)
+            .map(([key, metas]) => ({ userId: key, name: metas[metas.length - 1]?.name || 'Someone' }))
+            .sort((a, b) => (a.userId === userId ? -1 : b.userId === userId ? 1 : a.name.localeCompare(b.name))),
+        )
+      })
+      .on('broadcast', { event: 'claim' }, ({ payload }) => {
+        const p = payload as { name: string; item: string; action: 'claimed' | 'unclaimed' }
+        toast(`${p.name} ${p.action} ${p.item}`)
+      })
       .subscribe((s) => {
         setLive(s === 'SUBSCRIBED')
         if (s === 'SUBSCRIBED') setTimeout(load, 2000) // catch changes made while subscribing
       })
-    return () => { supabase.removeChannel(ch) }
-  }, [id, load])
+    channelRef.current = ch
+    return () => {
+      channelRef.current = null
+      supabase.removeChannel(ch)
+    }
+  }, [id, userId, load, toast])
+
+  // (Re)announce presence once connected, and whenever my name changes
+  useEffect(() => {
+    if (live && name) channelRef.current?.track({ name })
+  }, [live, name])
+
+  // Everyone on the page sees the AI finish
+  useEffect(() => {
+    if (!bill) return
+    if (prevStatus.current === 'processing' && bill.status === 'ready') toast(`Receipt ready · ${items.length} items`, 'success')
+    if (prevStatus.current === 'processing' && bill.status === 'failed') toast('Couldn’t read the receipt')
+    prevStatus.current = bill.status
+  }, [bill, items.length, toast])
 
   // Fallback poll while the AI is working, in case a realtime event is missed
   useEffect(() => {
@@ -90,6 +136,7 @@ export default function Bill() {
       setClaims((cs) => cs.filter((c) => c.id !== existing.id)) // optimistic
       const { error } = await supabase.from('claims').delete().eq('id', existing.id)
       if (error) load()
+      else channelRef.current?.send({ type: 'broadcast', event: 'claim', payload: { name: name || 'Someone', item: item.name, action: 'unclaimed' } })
     } else {
       const temp: Claim = {
         id: `temp-${item.id}`, item_id: item.id, bill_id: id, user_id: user.id,
@@ -98,6 +145,7 @@ export default function Bill() {
       setClaims((cs) => [...cs, temp])
       const { error } = await supabase.from('claims').insert({ item_id: item.id, bill_id: id, display_name: name })
       if (error) load()
+      else channelRef.current?.send({ type: 'broadcast', event: 'claim', payload: { name: name || 'Someone', item: item.name, action: 'claimed' } })
     }
   }
 
@@ -121,6 +169,7 @@ export default function Bill() {
 
   return (
     <div className="mt-2">
+      <Toasts toasts={toasts} />
       <div className="flex items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold">{bill.title ?? 'Bill'}</h1>
@@ -136,6 +185,7 @@ export default function Bill() {
           </button>
         )}
       </div>
+      <PresenceBar viewers={viewers} myId={user?.id} />
 
       {bill.status === 'processing' && (
         <div className="mt-6 flex flex-col items-center rounded-3xl bg-white p-8 shadow-sm">
