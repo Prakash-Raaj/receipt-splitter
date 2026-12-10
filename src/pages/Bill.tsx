@@ -10,6 +10,9 @@ import OwnerEditor from '../components/OwnerEditor'
 import WhoOwes from '../components/WhoOwes'
 import SharePanel from '../components/SharePanel'
 import { computeSplit } from '../lib/split'
+import { DEMO_BILL_ID, rememberBill } from '../lib/recent'
+import Spinner from '../components/Spinner'
+import NotFound from './NotFound'
 
 export default function Bill() {
   const { id } = useParams<{ id: string }>()
@@ -22,6 +25,7 @@ export default function Bill() {
   const [notFound, setNotFound] = useState(false)
   const [editing, setEditing] = useState(false)
   const [live, setLive] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     if (!id) return
@@ -30,7 +34,15 @@ export default function Bill() {
       supabase.from('items').select('*').eq('bill_id', id).order('created_at').order('id'),
       supabase.from('claims').select('*').eq('bill_id', id).order('created_at'),
     ])
+    const err = b.error ?? i.error ?? c.error
+    if (err) {
+      setLoadError(err.message)
+      setLoading(false)
+      return
+    }
+    setLoadError(null)
     if (!b.data) setNotFound(true)
+    else rememberBill(b.data.id, b.data.title ?? 'Bill')
     setBill(b.data as BillT | null)
     setItems((i.data ?? []) as Item[])
     setClaims((c.data ?? []) as Claim[])
@@ -91,8 +103,18 @@ export default function Bill() {
 
   const split = useMemo(() => (bill ? computeSplit(bill, items, claims) : null), [bill, items, claims])
 
-  if (loading) return <p className="mt-20 text-center text-stone-500">Loading bill…</p>
-  if (notFound || !bill) return <p className="mt-20 text-center text-stone-500">Bill not found.</p>
+  if (loading) return <Spinner label="Loading bill…" />
+  if (loadError && !bill)
+    return (
+      <div className="mt-20 text-center">
+        <p className="font-semibold">Couldn’t load this bill</p>
+        <p className="mt-1 text-sm text-stone-500">{loadError}</p>
+        <button onClick={() => { setLoading(true); load() }} className="mt-4 rounded-2xl bg-emerald-600 px-5 py-3 font-semibold text-white">
+          Retry
+        </button>
+      </div>
+    )
+  if (notFound || !bill) return <NotFound message="We couldn’t find that bill." />
 
   const isOwner = user?.id === bill.owner
   const total = Number(bill.subtotal ?? 0) + Number(bill.tax) + Number(bill.tip)
@@ -148,9 +170,20 @@ export default function Bill() {
         </div>
       )}
 
+      {bill.id === DEMO_BILL_ID && (
+        <div className="mt-3 rounded-2xl bg-sky-50 px-4 py-3 text-sm text-sky-900 ring-1 ring-sky-200">
+          👋 <b>Demo bill.</b> Maya, Leo and Priya already tapped in. Tap a few items, then open this link on another phone to watch it sync.
+        </div>
+      )}
+
       {bill.status === 'ready' && !editing && (
         <>
           <SharePanel title={bill.title ?? 'Bill'} />
+          {items.length === 0 && (
+            <div className="mt-4 rounded-2xl bg-white p-6 text-center text-sm text-stone-500 ring-1 ring-stone-200">
+              No items on this bill yet.{isOwner && ' Tap ✏️ Edit to add them.'}
+            </div>
+          )}
           <p className="mt-4 text-sm text-stone-500">Tap everything you had. Shared it? Others tap it too.</p>
           <ul className="mt-3 space-y-2">
             {items.map((it) => (
