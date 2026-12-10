@@ -28,3 +28,12 @@ export type Claim = {
   display_name: string | null
   created_at: string
 }
+
+export type Message = {
+  id: string
+  bill_id: string
+  user_id: string
+  display_name: string | null
+  body: string
+  created_at: string
+}

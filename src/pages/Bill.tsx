@@ -5,7 +5,8 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
 import { readReceipt } from '../lib/receipt'
 import { money } from '../lib/format'
-import type { Bill as BillT, Claim, Item } from '../lib/types'
+import type { Bill as BillT, Claim, Item, Message } from '../lib/types'
+import Chat from '../components/Chat'
 import ItemRow from '../components/ItemRow'
 import OwnerEditor from '../components/OwnerEditor'
 import WhoOwes from '../components/WhoOwes'
@@ -34,6 +35,13 @@ export default function Bill() {
   const [viewers, setViewers] = useState<Viewer[]>([])
   const [toasts, setToasts] = useState<Toast[]>([])
   const channelRef = useRef<RealtimeChannel | null>(null)
+  const [messages, setMessages] = useState<Message[]>([])
+  const [typing, setTyping] = useState<Record<string, { name: string; until: number }>>({})
+  const [unread, setUnread] = useState(0)
+  const [chatVisible, setChatVisible] = useState(false)
+  const chatVisibleRef = useRef(false)
+  const chatRef = useRef<HTMLElement>(null)
+  const lastTypingSent = useRef(0)
   const prevStatus = useRef<string | null>(null)
 
   const toast = useCallback((text: string, tone: Toast['tone'] = 'info') => {
@@ -44,10 +52,11 @@ export default function Bill() {
 
   const load = useCallback(async () => {
     if (!id) return
-    const [b, i, c] = await Promise.all([
+    const [b, i, c, m] = await Promise.all([
       supabase.from('bills').select('*').eq('id', id).maybeSingle(),
       supabase.from('items').select('*').eq('bill_id', id).order('created_at').order('id'),
       supabase.from('claims').select('*').eq('bill_id', id).order('created_at'),
+      supabase.from('messages').select('*').eq('bill_id', id).order('created_at', { ascending: false }).limit(100),
     ])
     const err = b.error ?? i.error ?? c.error
     if (err) {
@@ -61,6 +70,10 @@ export default function Bill() {
     setBill(b.data as BillT | null)
     setItems((i.data ?? []) as Item[])
     setClaims((c.data ?? []) as Claim[])
+    if (!m.error) {
+      const fresh = ((m.data ?? []) as Message[]).reverse()
+      setMessages((prev) => [...fresh, ...prev.filter((x) => x.id.startsWith('temp-'))])
+    }
     setLoading(false)
   }, [id])
 
@@ -74,6 +87,19 @@ export default function Bill() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'bills', filter: `id=eq.${id}` }, () => load())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'items', filter: `bill_id=eq.${id}` }, () => load())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'claims', filter: `bill_id=eq.${id}` }, () => load())
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `bill_id=eq.${id}` }, ({ new: row }) => {
+        const msg = row as Message
+        setMessages((ms) => (ms.some((x) => x.id === msg.id) ? ms : [...ms, msg]))
+        setTyping((t) => { const n = { ...t }; delete n[msg.user_id]; return n })
+        if (msg.user_id !== userId && !chatVisibleRef.current) setUnread((u) => u + 1)
+      })
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages', filter: `bill_id=eq.${id}` }, ({ old }) => {
+        setMessages((ms) => ms.filter((x) => x.id !== (old as Message).id))
+      })
+      .on('broadcast', { event: 'typing' }, ({ payload }) => {
+        const p = payload as { userId: string; name: string }
+        setTyping((t) => ({ ...t, [p.userId]: { name: p.name, until: Date.now() + 3500 } }))
+      })
       .on('presence', { event: 'sync' }, () => {
         const state = ch.presenceState<{ name: string }>()
         setViewers(
@@ -122,6 +148,53 @@ export default function Bill() {
     supabase.storage.from('receipts').createSignedUrl(bill.image_path, 3600)
       .then(({ data }) => setImgUrl(data?.signedUrl ?? null))
   }, [bill?.image_path])
+
+  // Expire stale "is typing" entries
+  useEffect(() => {
+    if (Object.keys(typing).length === 0) return
+    const t = setInterval(() => {
+      const now = Date.now()
+      setTyping((cur) => Object.fromEntries(Object.entries(cur).filter(([, v]) => v.until > now)))
+    }, 1000)
+    return () => clearInterval(t)
+  }, [typing])
+
+  // Unread badge: count messages that arrive while the chat is off-screen
+  useEffect(() => {
+    const el = chatRef.current
+    if (!el) return
+    const obs = new IntersectionObserver(([e]) => {
+      chatVisibleRef.current = e.isIntersecting
+      setChatVisible(e.isIntersecting)
+      if (e.isIntersecting) setUnread(0)
+    }, { threshold: 0.3 })
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [loading, bill?.status])
+
+  const sendMessage = useCallback(async (body: string) => {
+    if (!id || !userId) return false
+    const tempId = `temp-${Date.now()}`
+    const temp: Message = { id: tempId, bill_id: id, user_id: userId, display_name: name, body, created_at: new Date().toISOString() }
+    setMessages((ms) => [...ms, temp])
+    const { data, error } = await supabase.from('messages').insert({ bill_id: id, body, display_name: name }).select().single()
+    setMessages((ms) => {
+      const without = ms.filter((x) => x.id !== tempId)
+      if (error || !data) return without
+      return without.some((x) => x.id === data.id) ? without : [...without, data as Message]
+    })
+    if (error) toast('Message not sent. Try again.')
+    return !error
+  }, [id, userId, name, toast])
+
+  const sendTyping = useCallback(() => {
+    const now = Date.now()
+    if (now - lastTypingSent.current < 2000 || !userId) return
+    lastTypingSent.current = now
+    channelRef.current?.send({ type: 'broadcast', event: 'typing', payload: { userId, name: name || 'Someone' } })
+  }, [userId, name])
+
+  const typers = Object.entries(typing).filter(([uid]) => uid !== userId).map(([, v]) => v.name)
 
   const claimsByItem = useMemo(() => {
     const m = new Map<string, Claim[]>()
@@ -251,6 +324,22 @@ export default function Bill() {
           </div>
           {split && <WhoOwes split={split} myId={user?.id} />}
         </>
+      )}
+
+      {bill.status !== 'processing' && (
+        <Chat ref={chatRef} messages={messages} myId={user?.id} typers={typers} onSend={sendMessage} onTyping={sendTyping} />
+      )}
+
+      {!chatVisible && bill.status !== 'processing' && (
+        <button
+          onClick={() => chatRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+          className="fixed bottom-5 right-5 z-30 flex items-center gap-2 rounded-full bg-stone-900 px-4 py-3 text-sm font-semibold text-white shadow-xl active:scale-95"
+          style={{ marginBottom: 'env(safe-area-inset-bottom)' }}
+        >
+          💬 Chat
+          {unread > 0 && <span className="rounded-full bg-emerald-500 px-2 py-0.5 text-xs">{unread}</span>}
+          {unread === 0 && typers.length > 0 && <span className="text-xs text-stone-400">typing…</span>}
+        </button>
       )}
 
       {imgUrl && (
