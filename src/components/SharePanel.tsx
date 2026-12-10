@@ -2,7 +2,10 @@ import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 
 export default function SharePanel({ title }: { title: string }) {
-  const url = window.location.href
+  // Share the public production address, not whatever (possibly protected
+  // preview) URL this tab happens to be on. Falls back to the current origin.
+  const base = ((import.meta.env.VITE_PUBLIC_URL as string | undefined) || window.location.origin).replace(/\/+$/, '')
+  const url = `${base}${window.location.pathname}`
   const [qr, setQr] = useState<string | null>(null)
   const [showQr, setShowQr] = useState(false)
   const [copied, setCopied] = useState(false)
