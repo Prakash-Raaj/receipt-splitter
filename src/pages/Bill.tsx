@@ -1,30 +1,36 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
 import { readReceipt } from '../lib/receipt'
-import type { Bill as BillT, Item } from '../lib/types'
-
-const money = (n: number | null | undefined) => `$${Number(n ?? 0).toFixed(2)}`
+import { money } from '../lib/format'
+import type { Bill as BillT, Claim, Item } from '../lib/types'
+import ItemRow from '../components/ItemRow'
+import OwnerEditor from '../components/OwnerEditor'
 
 export default function Bill() {
   const { id } = useParams<{ id: string }>()
-  const { user } = useAuth()
+  const { user, name } = useAuth()
   const [bill, setBill] = useState<BillT | null>(null)
   const [items, setItems] = useState<Item[]>([])
+  const [claims, setClaims] = useState<Claim[]>([])
   const [imgUrl, setImgUrl] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [live, setLive] = useState(false)
 
   const load = useCallback(async () => {
     if (!id) return
-    const [b, i] = await Promise.all([
+    const [b, i, c] = await Promise.all([
       supabase.from('bills').select('*').eq('id', id).maybeSingle(),
-      supabase.from('items').select('*').eq('bill_id', id).order('created_at'),
+      supabase.from('items').select('*').eq('bill_id', id).order('created_at').order('id'),
+      supabase.from('claims').select('*').eq('bill_id', id).order('created_at'),
     ])
     if (!b.data) setNotFound(true)
     setBill(b.data as BillT | null)
     setItems((i.data ?? []) as Item[])
+    setClaims((c.data ?? []) as Claim[])
     setLoading(false)
   }, [id])
 
@@ -35,7 +41,11 @@ export default function Bill() {
       .channel(`bill-${id}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'bills', filter: `id=eq.${id}` }, () => load())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'items', filter: `bill_id=eq.${id}` }, () => load())
-      .subscribe((s) => s === 'SUBSCRIBED' && setTimeout(load, 2000)) // catch changes made while subscribing
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'claims', filter: `bill_id=eq.${id}` }, () => load())
+      .subscribe((s) => {
+        setLive(s === 'SUBSCRIBED')
+        if (s === 'SUBSCRIBED') setTimeout(load, 2000) // catch changes made while subscribing
+      })
     return () => { supabase.removeChannel(ch) }
   }, [id, load])
 
@@ -52,14 +62,53 @@ export default function Bill() {
       .then(({ data }) => setImgUrl(data?.signedUrl ?? null))
   }, [bill?.image_path])
 
+  const claimsByItem = useMemo(() => {
+    const m = new Map<string, Claim[]>()
+    for (const c of claims) m.set(c.item_id, [...(m.get(c.item_id) ?? []), c])
+    return m
+  }, [claims])
+
+  async function toggle(item: Item) {
+    if (!user || !id) return
+    const existing = claims.find((c) => c.item_id === item.id && c.user_id === user.id)
+    if (existing) {
+      setClaims((cs) => cs.filter((c) => c.id !== existing.id)) // optimistic
+      const { error } = await supabase.from('claims').delete().eq('id', existing.id)
+      if (error) load()
+    } else {
+      const temp: Claim = {
+        id: `temp-${item.id}`, item_id: item.id, bill_id: id, user_id: user.id,
+        display_name: name, created_at: new Date().toISOString(),
+      }
+      setClaims((cs) => [...cs, temp])
+      const { error } = await supabase.from('claims').insert({ item_id: item.id, bill_id: id, display_name: name })
+      if (error) load()
+    }
+  }
+
   if (loading) return <p className="mt-20 text-center text-stone-500">Loading bill…</p>
   if (notFound || !bill) return <p className="mt-20 text-center text-stone-500">Bill not found.</p>
 
   const isOwner = user?.id === bill.owner
+  const total = Number(bill.subtotal ?? 0) + Number(bill.tax) + Number(bill.tip)
 
   return (
     <div className="mt-2">
-      <h1 className="text-2xl font-bold">{bill.title ?? 'Bill'}</h1>
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold">{bill.title ?? 'Bill'}</h1>
+          <p className="flex items-center gap-1.5 text-xs text-stone-500">
+            <span className={`h-2 w-2 rounded-full ${live ? 'bg-emerald-500' : 'bg-stone-300'}`} />
+            {live ? 'Live' : 'Connecting…'}
+          </p>
+        </div>
+        {isOwner && bill.status === 'ready' && !editing && (
+          <button onClick={() => setEditing(true)}
+            className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-sm font-medium">
+            ✏️ Edit
+          </button>
+        )}
+      </div>
 
       {bill.status === 'processing' && (
         <div className="mt-6 flex flex-col items-center rounded-3xl bg-white p-8 shadow-sm">
@@ -88,29 +137,30 @@ export default function Bill() {
         </div>
       )}
 
-      {bill.status === 'ready' && (
-        <div className="mt-4 rounded-3xl bg-white p-2 shadow-sm">
-          <ul className="divide-y divide-stone-100">
+      {bill.status === 'ready' && editing && (
+        <div className="mt-4">
+          <OwnerEditor bill={bill} items={items} onChanged={load} onDone={() => { setEditing(false); load() }} />
+        </div>
+      )}
+
+      {bill.status === 'ready' && !editing && (
+        <>
+          <p className="mt-4 text-sm text-stone-500">Tap everything you had. Shared it? Others tap it too.</p>
+          <ul className="mt-3 space-y-2">
             {items.map((it) => (
-              <li key={it.id} className="flex items-center justify-between px-3 py-3">
-                <span>
-                  {it.qty > 1 && <span className="mr-1 text-stone-400">{it.qty}×</span>}
-                  {it.name}
-                </span>
-                <span className="font-mono">{money(it.price)}</span>
-              </li>
+              <ItemRow key={it.id} item={it} claims={claimsByItem.get(it.id) ?? []}
+                myId={user?.id} onToggle={() => toggle(it)} />
             ))}
           </ul>
-          <div className="space-y-1 border-t border-stone-200 px-3 py-3 text-sm">
+          <div className="mt-4 space-y-1 rounded-3xl bg-white px-4 py-3 text-sm ring-1 ring-stone-200">
             <div className="flex justify-between"><span>Subtotal</span><span className="font-mono">{money(bill.subtotal)}</span></div>
             <div className="flex justify-between"><span>Tax</span><span className="font-mono">{money(bill.tax)}</span></div>
             <div className="flex justify-between"><span>Tip</span><span className="font-mono">{money(bill.tip)}</span></div>
             <div className="flex justify-between pt-1 text-base font-bold">
-              <span>Total</span>
-              <span className="font-mono">{money(Number(bill.subtotal ?? 0) + Number(bill.tax) + Number(bill.tip))}</span>
+              <span>Total</span><span className="font-mono">{money(total)}</span>
             </div>
           </div>
-        </div>
+        </>
       )}
 
       {imgUrl && (
