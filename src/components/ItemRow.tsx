@@ -16,7 +16,9 @@ export default function ItemRow({ item, claims, myId, onToggle }: Props) {
       <button
         onClick={onToggle}
         className={`flex w-full items-start justify-between gap-3 rounded-2xl px-4 py-3 text-left transition active:scale-[0.99] ${
-          mine ? 'bg-emerald-50 ring-2 ring-emerald-500' : 'bg-white ring-1 ring-stone-200'
+          mine ? 'bg-emerald-50 ring-2 ring-emerald-500'
+            : unclaimed && item.price > 0 ? 'bg-amber-50 ring-1 ring-amber-300'
+            : 'bg-white ring-1 ring-stone-200'
         }`}
       >
         <div className="min-w-0 flex-1">
@@ -25,7 +27,9 @@ export default function ItemRow({ item, claims, myId, onToggle }: Props) {
             {item.name}
           </div>
           <div className="mt-1.5 flex flex-wrap gap-1">
-            {unclaimed ? (
+            {unclaimed && item.price < 0 ? (
+              <span className="rounded-full bg-sky-100 px-2 py-0.5 text-xs font-medium text-sky-800">Split across everyone</span>
+            ) : unclaimed ? (
               <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">Unclaimed</span>
             ) : (
               claims.map((c) => (

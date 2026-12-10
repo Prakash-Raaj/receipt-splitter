@@ -7,6 +7,9 @@ import { money } from '../lib/format'
 import type { Bill as BillT, Claim, Item } from '../lib/types'
 import ItemRow from '../components/ItemRow'
 import OwnerEditor from '../components/OwnerEditor'
+import WhoOwes from '../components/WhoOwes'
+import SharePanel from '../components/SharePanel'
+import { computeSplit } from '../lib/split'
 
 export default function Bill() {
   const { id } = useParams<{ id: string }>()
@@ -86,6 +89,8 @@ export default function Bill() {
     }
   }
 
+  const split = useMemo(() => (bill ? computeSplit(bill, items, claims) : null), [bill, items, claims])
+
   if (loading) return <p className="mt-20 text-center text-stone-500">Loading bill…</p>
   if (notFound || !bill) return <p className="mt-20 text-center text-stone-500">Bill not found.</p>
 
@@ -145,6 +150,7 @@ export default function Bill() {
 
       {bill.status === 'ready' && !editing && (
         <>
+          <SharePanel title={bill.title ?? 'Bill'} />
           <p className="mt-4 text-sm text-stone-500">Tap everything you had. Shared it? Others tap it too.</p>
           <ul className="mt-3 space-y-2">
             {items.map((it) => (
@@ -160,6 +166,7 @@ export default function Bill() {
               <span>Total</span><span className="font-mono">{money(total)}</span>
             </div>
           </div>
+          {split && <WhoOwes split={split} myId={user?.id} />}
         </>
       )}
 
